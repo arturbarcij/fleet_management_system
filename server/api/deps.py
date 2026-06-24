@@ -33,6 +33,7 @@ def agent_to_out(agent: Agent) -> AgentOut:
         id=agent.id,
         name=agent.name,
         capabilities=caps,
+        online=agent.online,
         registered_at=agent.registered_at,
         last_seen_at=agent.last_seen_at,
     )
