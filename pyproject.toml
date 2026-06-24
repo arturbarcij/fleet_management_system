@@ -1,0 +1,49 @@
+[project]
+name = "fleet-management"
+version = "0.1.0"
+description = "A simulated fleet management system: API server + remote agent."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "fastapi>=0.111",
+    "uvicorn[standard]>=0.30",
+    "sqlalchemy>=2.0",
+    "pydantic>=2.7",
+    "pydantic-settings>=2.3",
+    "httpx>=0.27",
+    "paho-mqtt>=2.1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.2",
+    "pytest-asyncio>=0.23",
+    "ruff>=0.5",
+    "amqtt>=0.11",  # pure-Python MQTT broker used by the integration tests
+]
+
+[project.scripts]
+fleet-server = "server.main:run"
+fleet-agent = "agent.main:run"
+fleet-mqtt-agent = "agent.mqtt_main:run"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["server", "agent"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+# B008: FastAPI relies on Depends()/Query() in argument defaults (intended pattern).
+# UP017/UP042: we keep timezone.utc and str+Enum for portability to older runtimes.
+ignore = ["B008", "UP017", "UP042"]

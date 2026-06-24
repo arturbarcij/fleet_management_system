@@ -1,0 +1,43 @@
+# One-command stack: MQTT broker + API server + a Python MQTT agent.
+#
+#   docker compose up --build
+#
+# Then post commands to the server at http://localhost:8000/docs and watch the
+# agent execute them over MQTT. To run the RUST agent instead, leave this stack
+# up (the broker is exposed on localhost:1883) and run `cargo run` in
+# rust-agent/ with AGENT_MQTT_HOST=localhost.
+
+services:
+  mosquitto:
+    image: eclipse-mosquitto:2
+    ports:
+      - "1883:1883"
+    volumes:
+      - ./mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+
+  server:
+    build: .
+    depends_on:
+      - mosquitto
+    environment:
+      FLEET_MQTT_ENABLED: "true"
+      FLEET_MQTT_HOST: mosquitto
+      FLEET_DATABASE_URL: "sqlite:////data/fleet.db"
+    ports:
+      - "8000:8000"
+    volumes:
+      - fleet-data:/data
+
+  python-agent:
+    build: .
+    depends_on:
+      - mosquitto
+      - server
+    command: ["python", "-m", "agent.mqtt_main"]
+    environment:
+      AGENT_ID: py-truck-1
+      AGENT_NAME: "Python Truck 1"
+      AGENT_MQTT_HOST: mosquitto
+
+volumes:
+  fleet-data:

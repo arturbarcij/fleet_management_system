@@ -1,0 +1,20 @@
+[package]
+name = "fleet-agent"
+version = "0.1.0"
+edition = "2021"
+description = "Rust remote agent for the fleet management system, speaking MQTT."
+
+[dependencies]
+# Pure-Rust MQTT client (sync API used here for readability).
+rumqttc = "0.24"
+# JSON (de)serialization for the MQTT message contract.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Used by the random_fail executor.
+rand = "0.8"
+# Ergonomic error handling.
+anyhow = "1"
+
+[[bin]]
+name = "fleet-agent"
+path = "src/main.rs"

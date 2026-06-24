@@ -1,0 +1,17 @@
+# Runtime + dev dependencies for the fleet management system.
+# Equivalent to: pip install -e ".[dev]"
+# (pyproject.toml is the source of truth; this file is provided for convenience.)
+
+fastapi>=0.111
+uvicorn[standard]>=0.30
+sqlalchemy>=2.0
+pydantic>=2.7
+pydantic-settings>=2.3
+httpx>=0.27
+paho-mqtt>=2.1
+
+# Dev / testing
+pytest>=8.2
+pytest-asyncio>=0.23
+ruff>=0.5
+amqtt>=0.11
