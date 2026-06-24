@@ -16,6 +16,16 @@ from server.models.enums import CommandStatus, is_terminal
 from server.models.schemas import AgentRegister, CommandCreate, CommandResult
 from server.services.lifecycle import transition
 
+# Statuses an agent may legitimately report as a command result.
+_RESULT_STATUSES = frozenset(
+    {
+        CommandStatus.RUNNING,
+        CommandStatus.SUCCEEDED,
+        CommandStatus.FAILED,
+        CommandStatus.TIMED_OUT,
+    }
+)
+
 
 class NotFoundError(Exception):
     """Raised when a referenced agent or command does not exist."""
@@ -40,8 +50,18 @@ class FleetService:
             id=data.id,
             name=data.name,
             capabilities=",".join(data.capabilities),
+            online=True,
         )
         return self.agents.upsert(agent)
+
+    def set_agent_offline(self, agent_id: str) -> None:
+        """Mark an agent offline (e.g. when its MQTT Last Will is delivered).
+
+        Unlike re-registering, this leaves the agent's name/capabilities intact.
+        """
+        if self.agents.get(agent_id) is None:
+            raise NotFoundError(f"Unknown agent {agent_id}")
+        self.agents.set_online(agent_id, False)
 
     def list_agents(self) -> list[Agent]:
         return self.agents.list()
@@ -95,30 +115,33 @@ class FleetService:
         transition(command, CommandStatus.DISPATCHED)
         return self.commands.save(command)
 
-    def mark_dispatched(self, command_id: str) -> Command:
-        """Mark a command DISPATCHED when it is pushed to an agent (e.g. over MQTT).
-
-        Idempotent: a no-op if the command is already DISPATCHED.
-        """
-        command = self.get_command(command_id)
-        transition(command, CommandStatus.DISPATCHED)
-        return self.commands.save(command)
-
     def report_result(self, command_id: str, result: CommandResult) -> Command:
         """Apply a result reported by an agent.
 
-        Idempotent: reporting a result for an already-terminal command returns
-        it unchanged rather than erroring, which makes agent retries safe.
+        * Only progress/terminal statuses are accepted as results.
+        * Idempotent: a result for an already-terminal command is a no-op, which
+          makes agent retries safe.
+        * A result implies the agent received the command, so a command still
+          PENDING (e.g. delivered by an MQTT push that never marked it dispatched)
+          is fast-forwarded through DISPATCHED first.
         """
+        if result.status not in _RESULT_STATUSES:
+            raise ConflictError(
+                f"{result.status.value} is not a valid result status"
+            )
+
         command = self.get_command(command_id)
         if is_terminal(CommandStatus(command.status)):
             return command
 
+        if CommandStatus(command.status) == CommandStatus.PENDING:
+            transition(command, CommandStatus.DISPATCHED)
+
+        transition(command, result.status)
         if result.result is not None:
             command.result = result.result
         if result.error is not None:
             command.error = result.error
-        transition(command, result.status)
         return self.commands.save(command)
 
     def cancel_command(self, command_id: str) -> Command:
