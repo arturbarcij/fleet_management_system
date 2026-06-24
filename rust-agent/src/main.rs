@@ -76,24 +76,26 @@ fn main() -> Result<()> {
         false,
     ));
 
-    // The sync client returns a Connection whose iterator drives the network
-    // and auto-reconnects. We publish via the cloneable `client` handle.
     let (client, mut connection) = Client::new(opts, 10);
-    client.subscribe(commands_topic(&cfg.id), QoS::AtLeastOnce)?;
 
+    // The connection iterator drives the network and auto-reconnects.
     for event in connection.iter() {
         match event {
-            // Connected (or reconnected): (re)announce ourselves.
-            Ok(Event::Incoming(Incoming::ConnAck(_))) => {
-                let online = serde_json::to_vec(&status_message(&cfg, "online"))?;
-                client.publish(status_topic(&cfg.id), QoS::AtLeastOnce, false, online)?;
-                println!("[agent {}] online and subscribed", cfg.id);
-            }
-            // A command arrived.
+            // Connected (or reconnected): (re)subscribe and (re)announce.
+            // rumqttc does not auto-resubscribe, so this must happen on every
+            // ConnAck or we silently stop receiving commands after a reconnect.
+            Ok(Event::Incoming(Incoming::ConnAck(_))) => on_connected(&client, &cfg),
+            // A command arrived: handle it on a worker thread so the network
+            // loop keeps pumping (a long `sleep` must not block keep-alives).
             Ok(Event::Incoming(Incoming::Publish(p))) => {
-                if let Err(e) = handle_command(&client, &cfg, &p.payload) {
-                    eprintln!("[agent {}] error handling command: {e}", cfg.id);
-                }
+                let client = client.clone();
+                let agent_id = cfg.id.clone();
+                let payload = p.payload.to_vec();
+                std::thread::spawn(move || {
+                    if let Err(e) = handle_command(&client, &agent_id, &payload) {
+                        eprintln!("[agent {agent_id}] error handling command: {e}");
+                    }
+                });
             }
             Ok(_) => {}
             Err(e) => {
@@ -105,19 +107,36 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-/// Execute one command and publish RUNNING followed by the terminal result.
-fn handle_command(client: &Client, cfg: &Config, payload: &[u8]) -> Result<()> {
-    let command: Command = serde_json::from_slice(payload)?;
-    println!("[agent {}] executing {} ({})", cfg.id, command.id, command.command_type);
+/// (Re)subscribe to our command topic and announce we're online. Errors are
+/// logged rather than propagated, so a transient hiccup never kills the agent.
+fn on_connected(client: &Client, cfg: &Config) {
+    if let Err(e) = client.subscribe(commands_topic(&cfg.id), QoS::AtLeastOnce) {
+        eprintln!("[agent {}] subscribe failed: {e}", cfg.id);
+    }
+    match serde_json::to_vec(&status_message(cfg, "online")) {
+        Ok(online) => {
+            if let Err(e) = client.publish(status_topic(&cfg.id), QoS::AtLeastOnce, false, online) {
+                eprintln!("[agent {}] online announce failed: {e}", cfg.id);
+            }
+        }
+        Err(e) => eprintln!("[agent {}] could not encode status: {e}", cfg.id),
+    }
+    println!("[agent {}] online and subscribed", cfg.id);
+}
 
-    publish_result(client, cfg, &command.id, "RUNNING", None, None)?;
+/// Execute one command and publish RUNNING followed by the terminal result.
+fn handle_command(client: &Client, agent_id: &str, payload: &[u8]) -> Result<()> {
+    let command: Command = serde_json::from_slice(payload)?;
+    println!("[agent {agent_id}] executing {} ({})", command.id, command.command_type);
+
+    publish_result(client, agent_id, &command.id, "RUNNING", None, None)?;
 
     match executors::execute(&command.command_type, &command.payload) {
         Outcome::Success(output) => {
-            publish_result(client, cfg, &command.id, "SUCCEEDED", Some(output), None)?;
+            publish_result(client, agent_id, &command.id, "SUCCEEDED", Some(output), None)?;
         }
         Outcome::Failure(error) => {
-            publish_result(client, cfg, &command.id, "FAILED", None, Some(error))?;
+            publish_result(client, agent_id, &command.id, "FAILED", None, Some(error))?;
         }
     }
     Ok(())
@@ -125,7 +144,7 @@ fn handle_command(client: &Client, cfg: &Config, payload: &[u8]) -> Result<()> {
 
 fn publish_result(
     client: &Client,
-    cfg: &Config,
+    agent_id: &str,
     command_id: &str,
     status: &str,
     result: Option<String>,
@@ -138,7 +157,7 @@ fn publish_result(
         error,
     };
     let payload = serde_json::to_vec(&msg)?;
-    client.publish(results_topic(&cfg.id), QoS::AtLeastOnce, false, payload)?;
+    client.publish(results_topic(agent_id), QoS::AtLeastOnce, false, payload)?;
     Ok(())
 }
 
