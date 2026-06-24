@@ -1,14 +1,20 @@
 """MQTT gateway: bridges the broker to the FleetService/database.
 
 Responsibilities:
-* Publish commands to ``fleet/{agent_id}/commands`` when an operator creates one.
+* Publish commands to ``fleet/{agent_id}/commands`` (best effort) when an
+  operator creates one.
 * Subscribe to ``fleet/+/results`` and ``fleet/+/status`` for the whole fleet.
 * On a result message, update the command's lifecycle in the database.
-* On a status message, register/refresh the agent.
+* On a status message, register/refresh the agent (online) or mark it offline
+  (its Last Will), and **re-deliver any PENDING commands** when it (re)connects.
 
-Runs paho's network loop on a background thread (``loop_start``), so callbacks
-execute off the main thread. Each callback opens its own short-lived database
-session, which is safe across threads.
+Delivery model: publishing does *not* mark a command DISPATCHED. The command
+stays PENDING — the durable record — until the agent actually responds. So a
+command published while an agent is offline is never lost; it is re-published
+when the agent next announces itself online.
+
+Runs paho's network loop on a background thread (``loop_start``). Each callback
+opens its own short-lived database session, which is safe across threads.
 """
 
 from __future__ import annotations
@@ -18,6 +24,7 @@ import logging
 import paho.mqtt.client as mqtt
 from sqlalchemy.orm import sessionmaker
 
+from server.models.enums import CommandStatus
 from server.models.schemas import AgentRegister, CommandResult
 from server.mqtt import topics
 from server.mqtt.messages import CommandMessage, ResultMessage, StatusMessage
@@ -48,7 +55,6 @@ class MqttGateway:
     # -- lifecycle --------------------------------------------------------
 
     def start(self) -> None:
-        """Connect and start the background network loop."""
         self._client.connect(self._host, self._port, self._keepalive)
         self._client.loop_start()
         logger.info("MQTT gateway connected to %s:%s", self._host, self._port)
@@ -60,27 +66,26 @@ class MqttGateway:
     # -- publishing -------------------------------------------------------
 
     def publish_command(self, agent_id: str, message: CommandMessage) -> None:
-        """Dispatch a command to its agent's command topic (QoS 1).
+        """Publish a command to its agent's command topic (QoS 1), best effort.
 
-        Publishing *is* the dispatch, so the command moves PENDING -> DISPATCHED
-        here. This keeps the lifecycle correct regardless of which transport
-        (HTTP poll or MQTT push) delivered the command.
+        The command is left PENDING in the database. If the broker can't accept
+        the publish (e.g. not connected), we log and leave it PENDING so it is
+        redelivered later rather than lost.
         """
-        with self._session_factory() as session:
-            service = FleetService(session)
-            try:
-                service.mark_dispatched(message.id)
-            except NotFoundError:
-                logger.warning("publish for unknown command %s", message.id)
-        self._client.publish(
+        info = self._client.publish(
             topics.commands_topic(agent_id), message.model_dump_json(), qos=1
         )
-        logger.info("dispatched command %s to %s", message.id, agent_id)
+        if info.rc != mqtt.MQTT_ERR_SUCCESS:
+            logger.warning(
+                "could not publish command %s to %s (rc=%s); it stays PENDING",
+                message.id,
+                agent_id,
+                info.rc,
+            )
 
     # -- subscriptions / inbound ------------------------------------------
 
     def _on_connect(self, client: mqtt.Client, _userdata, _flags, _rc, _props=None) -> None:
-        # Subscribe to the whole fleet's results and status with wildcards.
         client.subscribe([(topics.ALL_RESULTS, 1), (topics.ALL_STATUS, 1)])
         logger.info("subscribed to %s and %s", topics.ALL_RESULTS, topics.ALL_STATUS)
 
@@ -111,6 +116,20 @@ class MqttGateway:
 
     def _handle_status(self, payload: str) -> None:
         message = StatusMessage.model_validate_json(payload)
+
+        # Last Will / explicit offline: mark offline without clobbering the agent.
+        if message.state == "offline":
+            with self._session_factory() as session:
+                service = FleetService(session)
+                try:
+                    service.set_agent_offline(message.agent_id)
+                except NotFoundError:
+                    pass
+            logger.info("agent %s went offline", message.agent_id)
+            return
+
+        # Online: (re)register, then redeliver anything still PENDING for it.
+        pending: list[CommandMessage] = []
         with self._session_factory() as session:
             service = FleetService(session)
             service.register_agent(
@@ -120,4 +139,18 @@ class MqttGateway:
                     capabilities=message.capabilities,
                 )
             )
-        logger.info("agent %s reported status: %s", message.agent_id, message.state)
+            for cmd in service.list_commands_for_agent(
+                message.agent_id, CommandStatus.PENDING
+            ):
+                pending.append(
+                    CommandMessage(
+                        id=cmd.id, command_type=cmd.command_type, payload=cmd.payload
+                    )
+                )
+
+        for cmd in pending:
+            self.publish_command(message.agent_id, cmd)
+        if pending:
+            logger.info(
+                "redelivered %d pending command(s) to %s", len(pending), message.agent_id
+            )

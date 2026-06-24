@@ -88,9 +88,11 @@ idempotent execution**:
   result for an already-terminal command is a no-op rather than an error, so an
   agent that retries after a flaky network does not corrupt state. This is tested
   (`test_result_submission_is_idempotent`).
-- The lifecycle already includes a `DISPATCHED → PENDING` edge so that, in
-  Part B, a command leased to an agent that then crashes can be re-dispatched
-  (a visibility-timeout / lease, like SQS) instead of being lost.
+- Over MQTT, a command stays PENDING until the agent responds, and is
+  **re-delivered when an offline agent reconnects** — so a push to an offline
+  agent is never lost (see §8). The lifecycle also includes a `DISPATCHED →
+  PENDING` edge so that, in Part B, an HTTP-leased command whose agent then
+  crashes can be re-dispatched on a visibility-timeout (like SQS).
 
 The agent also reports `RUNNING` before executing, so operators get live progress
 and the server can later detect commands that started but never finished.
@@ -203,12 +205,21 @@ fleet/{agent_id}/status     agent -> server : online/offline + capabilities
 ```
 
 **Flow:** an operator's `POST /commands` persists the command (PENDING); the
-`MqttGateway` then marks it DISPATCHED and publishes it to the agent's command
-topic. The agent executes and publishes `RUNNING`, then a terminal result, to
-its results topic. The gateway — subscribed to `fleet/+/results` for the whole
-fleet — writes each result back through the same `FleetService`. Agents announce
-themselves on `fleet/{id}/status` (with an MQTT **last will** so the broker
-reports them offline on a crash), which auto-registers them server-side.
+`MqttGateway` publishes it to the agent's command topic. Crucially, **publishing
+does not mark the command DISPATCHED** — it stays PENDING (the durable record)
+until the agent actually responds. The agent executes and publishes `RUNNING`,
+then a terminal result, to its results topic. The gateway — subscribed to
+`fleet/+/results` for the whole fleet — writes each result back through the same
+`FleetService`, fast-forwarding the command through DISPATCHED on first contact.
+Agents announce themselves on `fleet/{id}/status`; an MQTT **last will** lets the
+broker mark an agent offline if it crashes (the gateway flips its `online` flag).
+
+**No lost commands.** Because publishing keeps the command PENDING, a command
+published while its agent is offline is not lost. When the agent (re)connects and
+re-announces itself online, the gateway **re-delivers every PENDING command** for
+it. This is covered by a dedicated test
+(`test_command_for_offline_agent_is_not_lost`): the command stays PENDING while
+the agent is down, then completes once it reconnects.
 
 **Why this is a strong design point:**
 
@@ -224,9 +235,10 @@ reports them offline on a crash), which auto-registers them server-side.
   drive the identical state machine and persistence, so nothing about
   correctness depends on the transport.
 
-The whole MQTT path is covered by an end-to-end test
-(`tests/integration/test_mqtt_flow.py`) that runs a real broker, the gateway, and
-a Python agent in-process and asserts a command flows all the way to SUCCEEDED.
+The whole MQTT path is covered by end-to-end tests
+(`tests/integration/test_mqtt_flow.py`) that run a real broker, the gateway, and
+a Python agent in-process: one asserts a command flows all the way to SUCCEEDED,
+the other asserts an offline agent's command is held and redelivered on reconnect.
 
 ## 9. What is intentionally deferred (and why)
 

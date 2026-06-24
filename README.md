@@ -148,13 +148,15 @@ Agent settings use the `AGENT_` prefix (see `agent/config.py`):
 ## Running tests
 
 ```bash
-pytest -q          # Python: 22 tests
+pytest -q          # Python: 23 tests
 ```
 
 The Python suite covers the lifecycle state machine and executors (unit), the
 full HTTP register → enqueue → claim → report flow with the real agent code, and
-a full **MQTT end-to-end test** (`tests/integration/test_mqtt_flow.py`) that runs
-a real broker + the server gateway + a Python agent in-process.
+two **MQTT end-to-end tests** (`tests/integration/test_mqtt_flow.py`) that run a
+real broker + the server gateway + a Python agent in-process: a happy-path
+round-trip, and an offline agent whose command is held and redelivered on
+reconnect.
 
 The Rust agent has its own unit tests:
 
