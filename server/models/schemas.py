@@ -35,6 +35,7 @@ class AgentOut(BaseModel):
     id: str
     name: str
     capabilities: list[str]
+    online: bool
     registered_at: datetime
     last_seen_at: datetime
 

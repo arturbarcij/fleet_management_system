@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from sqlalchemy import DateTime, ForeignKey, String, Text
+from sqlalchemy import Boolean, DateTime, ForeignKey, String, Text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 from server.models.enums import CommandStatus
@@ -33,6 +33,8 @@ class Agent(Base):
     name: Mapped[str] = mapped_column(String(255))
     # Comma-separated capability tags, e.g. "echo,sleep,cpu_report".
     capabilities: Mapped[str] = mapped_column(String(512), default="")
+    # Liveness: set False when the broker delivers the agent's Last Will.
+    online: Mapped[bool] = mapped_column(Boolean, default=True)
     registered_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     last_seen_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, onupdate=_utcnow

@@ -10,7 +10,7 @@ from __future__ import annotations
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from server.models.db_models import Agent, Command
+from server.models.db_models import Agent, Command, _utcnow
 from server.models.enums import CommandStatus
 
 
@@ -36,8 +36,14 @@ class AgentRepository:
         """Update last_seen_at to now (heartbeat / activity)."""
         agent = self.get(agent_id)
         if agent is not None:
-            from server.models.db_models import _utcnow
+            agent.last_seen_at = _utcnow()
+            self._session.commit()
 
+    def set_online(self, agent_id: str, online: bool) -> None:
+        """Set an agent's liveness flag without touching its other fields."""
+        agent = self.get(agent_id)
+        if agent is not None:
+            agent.online = online
             agent.last_seen_at = _utcnow()
             self._session.commit()
 
