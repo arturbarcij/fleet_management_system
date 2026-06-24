@@ -24,15 +24,19 @@ pub fn execute(command_type: &str, payload: &str) -> Outcome {
     }
 }
 
-/// Sleep for `payload` seconds (clamped to a sane range).
+/// Sleep for `payload` seconds (clamped to [0, 60], matching the Python agent).
 fn run_sleep(payload: &str) -> Outcome {
-    let seconds = if payload.is_empty() { 0.0 } else { payload.parse::<f64>().unwrap_or(-1.0) };
-    if seconds < 0.0 {
-        return Outcome::Failure(format!("invalid duration: {payload:?}"));
+    if payload.is_empty() {
+        return Outcome::Success("slept 0s".to_string());
     }
-    let seconds = seconds.min(60.0); // clamp to keep the simulation sane
-    sleep(Duration::from_secs_f64(seconds));
-    Outcome::Success(format!("slept {seconds}s"))
+    match payload.parse::<f64>() {
+        Ok(seconds) => {
+            let seconds = seconds.clamp(0.0, 60.0); // negatives -> 0, like Python
+            sleep(Duration::from_secs_f64(seconds));
+            Outcome::Success(format!("slept {seconds}s"))
+        }
+        Err(_) => Outcome::Failure(format!("invalid duration: {payload:?}")),
+    }
 }
 
 /// Fail with probability `payload` (default 0.5), to exercise the FAILED path.
