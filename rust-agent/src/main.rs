@@ -11,7 +11,9 @@
 
 mod executors;
 mod messages;
+mod workers;
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -19,6 +21,7 @@ use rumqttc::{Client, Event, Incoming, LastWill, MqttOptions, QoS};
 
 use executors::Outcome;
 use messages::{Command, ResultMessage, StatusMessage};
+use workers::{CommandDedup, DedupDecision, WorkerPool};
 
 /// Configuration read from `AGENT_*` environment variables.
 struct Config {
@@ -27,6 +30,9 @@ struct Config {
     capabilities: Vec<String>,
     host: String,
     port: u16,
+    worker_count: usize,
+    queue_size: usize,
+    dedup_capacity: usize,
 }
 
 impl Config {
@@ -42,6 +48,12 @@ impl Config {
             capabilities,
             host: env_or("AGENT_MQTT_HOST", "localhost"),
             port: env_or("AGENT_MQTT_PORT", "1883").parse().unwrap_or(1883),
+            worker_count: env_or("AGENT_WORKERS", "4").parse().unwrap_or(4).max(1),
+            queue_size: env_or("AGENT_QUEUE_SIZE", "64").parse().unwrap_or(64).max(1),
+            dedup_capacity: env_or("AGENT_DEDUP_SIZE", "256")
+                .parse()
+                .unwrap_or(256)
+                .max(1),
         }
     }
 }
@@ -62,7 +74,10 @@ fn status_topic(id: &str) -> String {
 
 fn main() -> Result<()> {
     let cfg = Config::from_env();
-    println!("[agent {}] connecting to {}:{}", cfg.id, cfg.host, cfg.port);
+    println!(
+        "[agent {}] connecting to {}:{} (workers={}, queue={})",
+        cfg.id, cfg.host, cfg.port, cfg.worker_count, cfg.queue_size
+    );
 
     let mut opts = MqttOptions::new(format!("agent-{}", cfg.id), cfg.host.clone(), cfg.port);
     opts.set_keep_alive(Duration::from_secs(60));
@@ -76,7 +91,17 @@ fn main() -> Result<()> {
         false,
     ));
 
-    let (client, mut connection) = Client::new(opts, 10);
+    let (client, mut connection) = Client::new(opts, 32);
+
+    let dedup = Arc::new(Mutex::new(CommandDedup::new(cfg.dedup_capacity)));
+    let pool = WorkerPool::spawn(
+        cfg.worker_count,
+        cfg.queue_size,
+        client.clone(),
+        cfg.id.clone(),
+        Arc::clone(&dedup),
+        handle_command,
+    );
 
     // The connection iterator drives the network and auto-reconnects.
     for event in connection.iter() {
@@ -85,17 +110,8 @@ fn main() -> Result<()> {
             // rumqttc does not auto-resubscribe, so this must happen on every
             // ConnAck or we silently stop receiving commands after a reconnect.
             Ok(Event::Incoming(Incoming::ConnAck(_))) => on_connected(&client, &cfg),
-            // A command arrived: handle it on a worker thread so the network
-            // loop keeps pumping (a long `sleep` must not block keep-alives).
             Ok(Event::Incoming(Incoming::Publish(p))) => {
-                let client = client.clone();
-                let agent_id = cfg.id.clone();
-                let payload = p.payload.to_vec();
-                std::thread::spawn(move || {
-                    if let Err(e) = handle_command(&client, &agent_id, &payload) {
-                        eprintln!("[agent {agent_id}] error handling command: {e}");
-                    }
-                });
+                dispatch_publish(&client, &cfg.id, &pool, &dedup, &p.payload);
             }
             Ok(_) => {}
             Err(e) => {
@@ -105,6 +121,63 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Parse, dedupe, and enqueue one MQTT command payload.
+fn dispatch_publish(
+    client: &Client,
+    agent_id: &str,
+    pool: &WorkerPool,
+    dedup: &Arc<Mutex<CommandDedup>>,
+    payload: &[u8],
+) {
+    let command: Command = match serde_json::from_slice(payload) {
+        Ok(command) => command,
+        Err(e) => {
+            eprintln!("[agent {agent_id}] invalid command payload: {e}");
+            return;
+        }
+    };
+
+    let dedup_action = {
+        let mut guard = dedup.lock().unwrap();
+        guard.try_start(&command.id)
+    };
+    match dedup_action {
+        DedupDecision::Accept => {}
+        DedupDecision::DuplicateInFlight => {
+            eprintln!("[agent {agent_id}] ignoring duplicate command {} (in flight)", command.id);
+            return;
+        }
+        DedupDecision::DuplicateCompleted => {
+            eprintln!(
+                "[agent {agent_id}] ignoring duplicate command {} (already completed)",
+                command.id
+            );
+            return;
+        }
+    }
+
+    match pool.try_enqueue(command) {
+        Ok(()) => {}
+        Err(command) => {
+            dedup.lock().unwrap().release(&command.id);
+            eprintln!(
+                "[agent {agent_id}] command queue full; rejecting {}",
+                command.id
+            );
+            if let Err(e) = publish_result(
+                client,
+                agent_id,
+                &command.id,
+                "FAILED",
+                None,
+                Some("agent command queue full".to_string()),
+            ) {
+                eprintln!("[agent {agent_id}] could not publish queue-full result: {e}");
+            }
+        }
+    }
 }
 
 /// (Re)subscribe to our command topic and announce we're online. Errors are
@@ -125,9 +198,11 @@ fn on_connected(client: &Client, cfg: &Config) {
 }
 
 /// Execute one command and publish RUNNING followed by the terminal result.
-fn handle_command(client: &Client, agent_id: &str, payload: &[u8]) -> Result<()> {
-    let command: Command = serde_json::from_slice(payload)?;
-    println!("[agent {agent_id}] executing {} ({})", command.id, command.command_type);
+fn handle_command(client: &Client, agent_id: &str, command: &Command) -> Result<()> {
+    println!(
+        "[agent {agent_id}] executing {} ({})",
+        command.id, command.command_type
+    );
 
     publish_result(client, agent_id, &command.id, "RUNNING", None, None)?;
 
@@ -157,7 +232,9 @@ fn publish_result(
         error,
     };
     let payload = serde_json::to_vec(&msg)?;
-    client.publish(results_topic(agent_id), QoS::AtLeastOnce, false, payload)?;
+    client
+        .publish(results_topic(agent_id), QoS::AtLeastOnce, false, payload)
+        .map_err(|e| anyhow::anyhow!("publish failed: {e}"))?;
     Ok(())
 }
 
